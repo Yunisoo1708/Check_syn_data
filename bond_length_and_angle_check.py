@@ -92,7 +92,7 @@ def bond_length_check(file): #Only check for canonical backbone not modified one
             for a_1, a_2 in bonded_side_chain_pairs: 
                 ideal_bond_length = SIDECHAIN_BONDS.get(frozenset((f'{a_1.element}', f'{a_2.element}')))
                 dist = bool(abs(np.sqrt(np.sum((a_1.get_coord() - a_2.get_coord())**2)) - ideal_bond_length) < TOL_STRICT)
-                distances[f'{a_1.get_id()}_{a_1.get_parent().id[1]}', f'{a_2.get_id()}_{a_2.get_parent().id[1]}'] = True if dist is True else {'measured_dist': abs(np.sqrt(np.sum((a_1.get_coord() - a_2.get_coord())**2)) - ideal_bond_length), 'ideal_bond_length': ideal_bond_length}
+                distances[f'{a_1.id}_{a_1.get_parent().id[1]}_{a_1.get_parent().get_parent()}-{a_2.id}_{a_2.get_parent().id[1]}_{a_2.get_parent().get_parent().id}'] = True if dist is True else {'measured_dist': abs(np.sqrt(np.sum((a_1.get_coord() - a_2.get_coord())**2)) - ideal_bond_length), 'ideal_bond_length': ideal_bond_length}
         else:
             pass 
 
@@ -119,7 +119,7 @@ def angle_check(file):
             prev_C = residues[idx-1]['C'].copy()
             prev_C.id = 'C-1'
             prev_C.set_parent(residues[idx-1])
-            backbone_atoms += [next_N]
+            backbone_atoms += [prev_C]
 
         backbone_combinations = combinations(backbone_atoms, 3)  #Current solution only works for canonical backbone first. 
         side_chain_combinations = combinations(side_chain_atoms, 3)
@@ -136,9 +136,11 @@ def angle_check(file):
                 if result is None: 
                     continue
                 standard_angle, deviation = result
-                angle[f'{a1.id}_{a1.get_parent().id[1]}-{a2.id}_{a2.get_parent().id[1]}-{a3.id}_{a3.get_parent().id[1]}'] = (float(angle_value), bool(abs(angle_value - standard_angle) < TOL_SIGMA * deviation), standard_angle) #PROBLEM: `angle` is a number here (see the dict on top), so item assignment fails. Also the key `minor` is a tuple of Atom objects, hard to read; use the names + residue number. #Toll_sigma = Idea of how spread do you want the thing to be.
+                angle[f'{a1.id}_{a1.get_parent().id[1]}_{a1.get_full_id()[2]}-{a2.id}_{a2.get_parent().id[1]}_{a2.get_full_id()[2]}-{a3.id}_{a3.get_parent().id[1]}_{a3.get_full_id()[2]}'] = (float(angle_value), bool(abs(angle_value - standard_angle) < TOL_SIGMA * deviation), standard_angle) #PROBLEM: `angle` is a number here (see the dict on top), so item assignment fails. Also the key `minor` is a tuple of Atom objects, hard to read; use the names + residue number. #Toll_sigma = Idea of how spread do you want the thing to be.
 
     return angle 
+
+#a1.get_full_id(). Returns ('structure', 0, 'A', (' ', 1, ' '), ('N', ' '))
 
 
 if __name__ =='__main__':
@@ -149,16 +151,17 @@ if __name__ =='__main__':
     bond_mapping = bond_length_check(structure)
     angle_mapping = angle_check(structure)
     for b, d in bond_mapping.items(): 
-        if d is dict: 
-            dist, ideal_angle = d
-            print(f'Bond length error at {b} with distance ({dist}) with ideal bond angle ({ideal_angle})')
+        if isinstance(d, dict):
+            dist = d['measured_dist']
+            ideal_bond = d['ideal_bond_length']
+            print(f'Bond length error at {b} with distance ({dist}) with ideal bond angle ({ideal_bond})')
         else: 
             pass
 
     for a, v in angle_mapping.items():
         ang_v, bool, standard_angle = v 
         if bool is False:
-            print(f'Angle error at {a} with value {ang_v} with ideal angle {standard_angle}')
+            print(f'Angle error at {a} with value ({ang_v}) with ideal angle ({standard_angle})')
         else:
             pass
 
