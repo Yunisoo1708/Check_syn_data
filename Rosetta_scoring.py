@@ -1,3 +1,4 @@
+import pyrosetta
 import pyrosetta.rosetta.core.scoring as score 
 from pyrosetta.rosetta.core.select.residue_selector import ResidueIndexSelector, NeighborhoodResidueSelector, NotResidueSelector #Selecting residues in Pyrosetta. NotResidueSelector: Invert of the select one residue.
 from pyrosetta.rosetta.core.kinematics import MoveMap
@@ -8,7 +9,7 @@ import string #From A to W in alphabet
 from pyrosetta.rosetta.protocols.relax import FastRelax #Rolates the side chain to relax its energies
 from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover #Measuring the binding related information tool
 from pyrosetta.rosetta.core.pose import DockingPartners
-from helper_functions import get_chains
+from helper_functions import get_chains, log_result
 pyrosetta.init()
 
 #Hyperparameter: 
@@ -95,7 +96,7 @@ ncflow, config = load_ncflow(device=device)
 conf_model, _ = load_ncflow(name='conf', device=device) #loading confidence model
 
 
-def chop_residue(file, previous_id: list = None, peptide_id=None):
+def chop_residue(file, previous_id: list = None, peptide_id=None, random: bool=True):
     parser = MMCIFParser(QUIET=True) if Path(file).suffix == ".cif" else PDBParser(Quiet=True) #Note Biopython requires occupancy column to indication how much of the time does the atom spends that position. (Biotite doesn't provide this so you need to add this manually see in substituion() function)
     control_structure = parser.get_structure('x', file)
     model = control_structure[0]
@@ -103,13 +104,20 @@ def chop_residue(file, previous_id: list = None, peptide_id=None):
     interface = interface_residues(model, peptide_id, cutoff=4) #Interface = List containing residues within contact
     previous_id = [] if previous_id == None else previous_id
     candidates = [r for r in interface if is_aa(r, standard=True) and r.id[1] not in previous_id] #Removing the residues to avoid. Remember r.id[1] returns the index of the residue
-    lucky_number = np.random.randint(0, len(candidates))
-    lucky_residue = candidates[lucky_number]
 
-    resname = lucky_residue.get_resname()
-    chain_id = lucky_residue.get_parent().id
-    resnum = lucky_residue.id[1]
-    return chain_id, resnum, control_structure, resname
+    if random:
+        lucky_number = np.random.randint(0, len(candidates)) 
+        lucky_residue = candidates[lucky_number]
+
+        resname = lucky_residue.get_resname()
+        chain_id = lucky_residue.get_parent().id
+        resnum = lucky_residue.id[1]
+        return chain_id, resnum, file, resname
+    else: 
+        list_resnum = [r.id[1] for r in candidates]
+        list_chain_id = [r.get_parent().id for r in candidates]
+        list_resname = [r.get_resname() for r in candidates]
+        return list_chain_id, list_resnum, file, list_resname #List of chain_id, list of resnumber, control file, and list of resname for interface residues.
 
 import biotite.structure.io as bsio # NOTE: .io only a reading and writing files. Turns cif or pdb file into an array table#Biotite another library such as biopython but it stores structure as a big table rather than nested list like biopython
 #NOTE: 3 Different chain id in biotite(chain_id, res_id, res_name, atom_name, element, coord). (self.chain_id = A whole array not individual atom) 
@@ -122,7 +130,7 @@ Data_path = Path(__file__).parent/'data'/'ncaa'
 pool = torch.load(Data_path/'cys_pool.pth', weights_only=False) #False because the .pth also contains biotite object. Not only torch saved object.
 #print(pool['HIS']) #can use type() to check the object type
 
-def substitution(file, chain_id, resnum, s_c, file_prefix: str): 
+def substitution(file, chain_id, resnum, s_c, file_prefix: str, chain_fixed: bool=False): 
     st = bsio.load_structure(file, model=1) #Model=1 returns the table for first model only
     #NOTE: Category name: ['chain_id', 'res_id', 'ins_code', 'res_name', 'hetero', 'atom_name', 'element'] (Checked by: get_annotation_categories())
     peptide = st[(st.chain_id == chain_id) & (st.element != 'H')] #Boolean indexing
@@ -186,7 +194,9 @@ def iteration(relaxed_control, file_prefix, outpath, list_sc, resnum, chain_id, 
         source = relaxed_control if starting_pose is None else starting_pose
         path_mstruct = substitution(source, chain_id, resnum, s_c, file_prefix)
         ddG, ddG_binding = score_binding(relaxed_control, str(path_mstruct), control_relaxed=True,mutant_relaxed=True) #Reason: Mutant is created from the 
-        
+        kept = True if ddG<0 and ddG_binding<0 else False
+        log_result(HERE/'log_results'/'scan.csv', chain=chain_id, resnum=resnum, ncaa= s_c, ddG=ddG, ddG_binding=ddG_binding, kept=kept, file=path_mstruct.name)
+
         if ddG < 0 and ddG_binding < 0: 
             shutil.move(path_mstruct, outpath/f'{path_mstruct.stem}_({ddG_binding:.3f}).cif') #Moving the files from old draft folder to the actual training file. .3f use 3 floats after the decimal place.
             #NOTE: .name separates based on last "/"" and .stem separates based on before last ".". .parent = Path before the file name
@@ -196,7 +206,6 @@ def iteration(relaxed_control, file_prefix, outpath, list_sc, resnum, chain_id, 
     return history_best_combination
     
                      
-
 def score_eval(file, resnum_ref=None, list_rc= s_c_list.keys(), n_rounds: int = 5): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum
     chain_fixed_file = get_chains(file)
     relaxed_control = relax_pose(chain_fixed_file)
@@ -208,7 +217,7 @@ def score_eval(file, resnum_ref=None, list_rc= s_c_list.keys(), n_rounds: int = 
 
     path_prefix = Path(file).stem.split('_')[0] #.stem returns a str list.
 
-    chain_id, resnum, _, _ = chop_residue(control_path, resnum_ref)
+    list_chain_id, list_resnum, _, _ = chop_residue(control_path, resnum_ref, random=False)
     outpath = HERE/'training_poses'
     outpath_1 = outpath/'sub_1'
     outpath_1.mkdir(parents=True, exist_ok=True)
@@ -218,41 +227,59 @@ def score_eval(file, resnum_ref=None, list_rc= s_c_list.keys(), n_rounds: int = 
     for idx in range(n_rounds): #NOTE: This approach only works with a random number residues being selected but not all random lucky numbers are tested. (If data turns out bad, want to consider this again)
         if idx == 0: 
             survived_structure[str(idx+1)] = {}
-            combination = iteration(control_path, path_prefix, outpath, list_rc, resnum, chain_id)
-            for resnum, _, structure in combination: 
-                survived_structure[str(idx+1)][structure] = {'used_time': 0, 'used_res_num': []} #resnum = lucky number  
-                survived_structure[str(idx+1)][structure]['used_res_num'].append(resnum)
-
-            outpath_n = outpath/f'sub_{idx+1}'
-            outpath_n.mkdir(parents=True, exist_ok=True)
-        else:
             outpath_n = outpath/f'sub_{idx+1}'
             outpath_n.mkdir(parents=True, exist_ok=True)
 
-            survived_structure[str(idx+1)] = {}
-            for modified_structure in survived_structure[str(idx)].keys(): 
-                chain_id_n, resnum_n, _, _= chop_residue(modified_structure, previous_id=survived_structure[str(idx)][modified_structure]['used_res_num'])
-                combination = iteration(control_path, path_prefix, outpath_n, list_rc, resnum_n, chain_id_n, modified_structure)
-
+            for index in range(len(list_resnum)):
+                chain_id = list_chain_id[index]
+                resnum = list_resnum[index]
+                combination = iteration(control_path, path_prefix, outpath, list_rc, resnum, chain_id)
                 for resnum, _, structure in combination: 
-                    survived_structure[str(idx+1)][structure] = {'used_time': 0, 'used_res_num': survived_structure[str(idx)][modified_structure]['used_res_num'].copy()} #resnum = lucky number. Used in id in previous structure
-                    survived_structure[str(idx+1)][structure]['used_res_num'] += [resnum]
+                    survived_structure[str(idx+1)][structure] = {'used_res_num': []} #resnum = lucky number  
+                    survived_structure[str(idx+1)][structure]['used_res_num'].append(resnum)
+        else:
+            survived_structure[str(idx+1)] = {}
+            outpath_n = outpath/f'sub_{idx+1}'
+            outpath_n.mkdir(parents=True, exist_ok=True)
+
+            for modified_structure in survived_structure[str(idx)].keys(): 
+                list_chain_id_n, list_resnum_n, _, _= chop_residue(modified_structure, previous_id=survived_structure[str(idx)][modified_structure]['used_res_num'], random=False)
+                for index in range(len(list_resnum_n)):
+                    chain_id_n = list_chain_id_n[index]
+                    resnum_n = list_resnum_n[index]
+                    combination = iteration(control_path, path_prefix, outpath_n, list_rc, resnum_n, chain_id_n, modified_structure)
+                    for resnum, _, structure in combination: 
+                        survived_structure[str(idx+1)][structure] = {'used_res_num': survived_structure[str(idx)][modified_structure]['used_res_num'].copy()} #resnum = lucky number. Used in id in previous structure
+                        survived_structure[str(idx+1)][structure]['used_res_num'] += [resnum]
 
     print('Finished iteration')
 
+
 from pyrosetta.rosetta.protocols.simple_moves import MutateResidue
-def score_eval_mini(file, resnum, chain_id):
+def score_eval_mini(file, resnum, chain_id, aa_replace: str): #aa_replace should be 3 letters
     chain_fixed_file = get_chains(file)
     relaxed_control = relax_pose(chain_fixed_file)
-    residue_index = relaxed_control.pdb_info().pdb2pose(chain_id, resnum) #pdb2pose returns pyrosetta index  (1,2,3,...) from chain_id and resnum in pdb. 
-    mutation = MutateResidue(residue_index, 'ALA')
-    mutation.apply(relaxed_control)
-    relaxed_control.dump_cif('Ala_screen_2AN6')
-    ddG, ddG_binding = score_binding(relaxed_control, Path('Ala_screen_2AN6'), control_relaxed=True,mutant_relaxed=True) #Reason: Mutant is created from the 
+    pdb_id = Path(file).stem.split('_')[0]
+    Control_path = HERE/'complex_relaxed_pose_repo'/f'eval_mini_{pdb_id}_{resnum}{chain_id}_chains_fixed.cif' #Better to have any variable to exist outside first rather than inside f'string.
+    relaxed_control.dump_cif(str(Control_path))
+
+    r_c_copy = relaxed_control.clone() #Rosetta has no copy() method
+    residue_index = r_c_copy.pdb_info().pdb2pose(chain_id, resnum) #pdb2pose returns pyrosetta index  (1,2,3,...) from chain_id and resnum in pdb. 
+    mutation = MutateResidue(residue_index, aa_replace.upper())
+    mutation.apply(r_c_copy)
+
+    Mutant_dir = HERE/'eval_mini_mutant'
+    Mutant_dir.mkdir(parents=True, exist_ok=True)
+    Mutant_path = Mutant_dir/f'mutant_{pdb_id}_{resnum}{chain_id}_to_{aa_replace.upper()}_chains_fixed.cif' #Chains_fixed to avoid score_binding to rerun get_chains again.
+    r_c_copy.dump_cif(str(Mutant_path))
+    relaxed_mutant = relax_pose(str(Mutant_path), chain_id=chain_id, resnum=resnum)
+    relaxed_mutant.dump_cif(str(Mutant_path))
+
+    ddG, ddG_binding = score_binding(str(Control_path), str(Mutant_path), control_relaxed=True,mutant_relaxed=True) #Reason: Mutant is created from the 
     return ddG, ddG_binding
     
-    
-            
+
+#Visualize confidence of reconstruction in Pymol:     
 def show_in_pymol(parent_res, s_c, chain_id, resnum):
     cmd.reinitialize()
     cmd.load(f'substitued_{parent_res}_by_{s_c}.cif', 'complex')
@@ -264,5 +291,5 @@ def show_in_pymol(parent_res, s_c, chain_id, resnum):
 
 
 if __name__ == '__main__':
-    score_eval_mini(str(Path(__file__).parent/'draft_modified_structure'/'2AN6_(VAL124_SMC)_chains_fixed.cif'), 124, 'B')
+    score_eval('2AN6_test_chains_fixed.cif')
     
