@@ -36,7 +36,7 @@ def get_chains(file):
 
 import csv
 #Columns of the results table. One row = one substituted structure (one residue + one side chain).
-RESULT_COLUMNS = ['round', 'chain', 'resnum', 'parent_res', 'ncaa', 'ddG', 'ddG_binding', 'conf_mean', 'kept', 'file', 'repeat']
+RESULT_COLUMNS = ['round', 'chain', 'resnum', 'parent_res', 'ncaa', 'ddG', 'ddG_binding', 'conf_mean', 'kept', 'file', 'repeat', 'ddG_mean', 'ddG_binding_mean'] #Old columns keep their positions (existing csv files stay aligned); the *_mean columns are new and sit at the end
 
 def log_result(csv_path, **values):
     """Add ONE row to a CSV table. Creates the file (with the header) the first time.

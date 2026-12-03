@@ -190,7 +190,7 @@ def substitution(file, chain_id, resnum, s_c, file_prefix: str):
     control = control[control.chain_id != chain_id] + control[control.chain_id == chain_id] #Following pattern in modified_complex
     bsio.save_structure(control_path, control)
 
-    control_relax_pose = relax_pose(control, chain_id, resnum)
+    control_relax_pose = relax_pose(control_path, chain_id, resnum)
     control_relax_pose.dump_cif(str(control_path))
 
     return cif_path, control_path
@@ -214,7 +214,7 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
     comprehensive_data = {k: [] for k in list_rc} #Returning dict per side_chains. Each value inside dict (ddG, ddG_binding, path_to_generated_structure)
     super_real_data = {k: {} for k in list_rc}
     for repeat_idx in range(n_repeats):
-        path = trash_relaxed_repo/f'{path_prefix}_(rep={repeat_idx})_relaxed.cif'
+        path = trash_relaxed_repo/f'{path_prefix}_{chain_id}{resnum}_(rep={repeat_idx})_relaxed.cif' #chain+resnum in the name: parallel workers (one per residue) must not write the same file
         missing = [s for s in list_rc if (repeat_idx, s) not in done] #Side chains of this repeat that still have to be run
         partial = len(missing) < len(list_rc) #Some of this repeat was saved before the crash, so its relaxed control must be reused (all 6 side chains share the same control)
         if missing and not (partial and path.exists()):
@@ -225,7 +225,7 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
                 ddG_value, ddG_binding_value, mut_path = done[(repeat_idx, s_c)] #Already saved: take it from the csv instead of recomputing
             else:
                 ddG_value, ddG_binding_value, mut_path = one_trial(path, chain_id, resnum, s_c, file_prefix=f'{path_prefix}_rep{repeat_idx}')
-                log_result(trials_csv, repeat=repeat_idx, chain=chain_id, resnum=resnum, ncaa=s_c, ddG=ddG_value, ddG_binding=ddG_binding_value, file=str(mut_path)) #Full path (not just the name) so a resume can find the file again
+                log_result(trials_csv, round=round, repeat=repeat_idx, chain=chain_id, resnum=resnum, ncaa=s_c, ddG=ddG_value, ddG_binding=ddG_binding_value, file=str(mut_path)) #Full path (not just the name) so a resume can find the file again
             comprehensive_data[s_c].append((ddG_value, ddG_binding_value, mut_path))
 
     for k in comprehensive_data.keys():
@@ -248,7 +248,7 @@ def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats
     history_best_combination = []
 
     source = relaxed_control if starting_pose is None else starting_pose
-    repeat_design_data = repeat_design(source, chain_id, resnum, file_prefix, n_repeats, list_sc)
+    repeat_design_data = repeat_design(source, chain_id, resnum, file_prefix, n_repeats, list_sc, round)
 
     for s_c, d in repeat_design_data.items(): 
         keep = True
@@ -256,7 +256,7 @@ def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats
             continue #Remove structures that does not pass the baseline
         else:  
             mutant_path = d['mutant_path'][len(d['mutant_path'])//2] #Returning the median (#NOTE can change to last structure) structure as the representative structure for continuing modification.
-            log_result(HERE/'log_results'/f'scan_{file_prefix}.csv', chain=chain_id, resnum=resnum, ncaa= s_c, ddG=ddG, ddG_binding=ddG_binding, kept=keep, file=path_mstruct.name)
+            log_result(HERE/'log_results'/f'scan_{file_prefix}_{chain_id}{resnum}.csv', round=round, chain=chain_id, resnum=resnum, ncaa= s_c, ddG_mean=d['mean_ddG'], ddG_binding_mean=d['mean_ddG_binding'], kept=keep, file=mutant_path.name)
             shutil.move(mutant_path, outpath/f'{mutant_path.stem}.cif') #Moving the files from old draft folder to the actual training file. .3f use 3 floats after the decimal place.
             history_best_combination.append((resnum, s_c, outpath/f'{mutant_path.stem}.cif'))
 
@@ -264,7 +264,27 @@ def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats
     return history_best_combination
     
                      
-def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, as_completed
+def run_residues_parallel(jobs, n_workers):
+    """jobs: list of (chain_id, resnum, kwargs for iteration). Runs ONE residue per worker process.
+    Yields (chain_id, resnum, combination) as each residue finishes. A residue that crashes is reported and skipped (its trials_*.csv keeps the progress, so re-running resumes it).
+    'spawn' = every worker is a fresh Python that imports this file => own PyRosetta, own NCFlow models, own GPU context (nothing is shared, so nothing can clash)."""
+    if n_workers <= 1: #No pool: same behaviour as the old sequential loop
+        for chain_id, resnum, kw in jobs:
+            yield chain_id, resnum, iteration(resnum=resnum, chain_id=chain_id, **kw)
+        return
+    with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context('spawn')) as ex:
+        futures = {ex.submit(iteration, resnum=resnum, chain_id=chain_id, **kw): (chain_id, resnum) for chain_id, resnum, kw in jobs}
+        for fut in as_completed(futures): #as_completed = whichever residue finishes first comes first
+            chain_id, resnum = futures[fut]
+            try:
+                yield chain_id, resnum, fut.result()
+            except Exception as e:
+                print(f'Residue {chain_id}{resnum} FAILED: {type(e).__name__}: {e}. Re-run to resume it.')
+
+def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50, n_workers: int = 4): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum. n_workers = residues processed at the same time (round 1 only)
+    list_rc = list(list_rc) #dict_keys cannot be sent to another process (not picklable)
     chain_fixed_file = get_chains(file)
     relaxed_control = relax_pose(chain_fixed_file)
     repository = HERE/'complex_relaxed_pose_repo'
@@ -288,12 +308,10 @@ def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds:
             outpath_n = outpath/f'sub_{idx+1}'
             outpath_n.mkdir(parents=True, exist_ok=True)
 
-            for index in range(len(list_resnum)):
-                chain_id = list_chain_id[index]
-                resnum = list_resnum[index]
-                combination = iteration(control_path, path_prefix, list_rc, resnum, chain_id, n_repeats, round=idx, outpath=outpath)
-                for resnum, _, structure in combination: 
-                    survived_structure[str(idx+1)][structure] = {'used_res_num': []} #resnum = lucky number  
+            jobs = [(list_chain_id[index], list_resnum[index], dict(relaxed_control=control_path, file_prefix=path_prefix, list_sc=list_rc, n_repeats=n_repeats, round=idx, outpath=outpath)) for index in range(len(list_resnum))] #One job per interface residue
+            for chain_id, resnum, combination in run_residues_parallel(jobs, n_workers):
+                for resnum, _, structure in combination:
+                    survived_structure[str(idx+1)][structure] = {'used_res_num': []} #resnum = lucky number
                     survived_structure[str(idx+1)][structure]['used_res_num'].append(resnum)
         else:
             survived_structure[str(idx+1)] = {}
@@ -349,5 +367,7 @@ def show_in_pymol(parent_res, s_c, chain_id, resnum):
 
 
 if __name__ == '__main__':
-    score_eval('2AN6_test_chains_fixed.cif')
+    import os
+    os.environ['OMP_NUM_THREADS'] = '1' #Set BEFORE the workers start (they inherit it): stops each worker's torch/numpy from grabbing every core and fighting the others
+    score_eval('2AN6_test_chains_fixed.cif', n_workers=4)
     
