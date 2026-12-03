@@ -36,7 +36,7 @@ def get_chains(file):
 
 import csv
 #Columns of the results table. One row = one substituted structure (one residue + one side chain).
-RESULT_COLUMNS = ['round', 'chain', 'resnum', 'parent_res', 'ncaa', 'ddG', 'ddG_binding', 'conf_mean', 'kept', 'file']
+RESULT_COLUMNS = ['round', 'chain', 'resnum', 'parent_res', 'ncaa', 'ddG', 'ddG_binding', 'conf_mean', 'kept', 'file', 'repeat']
 
 def log_result(csv_path, **values):
     """Add ONE row to a CSV table. Creates the file (with the header) the first time.
@@ -51,4 +51,13 @@ def log_result(csv_path, **values):
         if is_new:
             writer.writeheader()
         writer.writerow(values)
+
+def read_results(csv_path):
+    """Read back a table written by log_result. Returns a list of dicts (one per row), or [] if the file does not exist yet.
+    NOTE: every value comes back as a string, so convert with int()/float() where needed."""
+    csv_path = Path(csv_path)
+    if not csv_path.exists():
+        return []
+    with open(csv_path, newline='') as f:
+        return list(csv.DictReader(f)) #DictReader is the reading twin of DictWriter: each row becomes {column name: value}.
 
