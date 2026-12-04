@@ -214,6 +214,7 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
     comprehensive_data = {k: [] for k in list_rc} #Returning dict per side_chains. Each value inside dict (ddG, ddG_binding, path_to_generated_structure)
     super_real_data = {k: {} for k in list_rc}
     for repeat_idx in range(n_repeats):
+        #!Claude wrote this: chain + resnum added to the file name so that parallel workers (one per residue) never write the same file. (Just line 217)
         path = trash_relaxed_repo/f'{path_prefix}_{chain_id}{resnum}_(rep={repeat_idx})_relaxed.cif' #chain+resnum in the name: parallel workers (one per residue) must not write the same file
         missing = [s for s in list_rc if (repeat_idx, s) not in done] #Side chains of this repeat that still have to be run
         partial = len(missing) < len(list_rc) #Some of this repeat was saved before the crash, so its relaxed control must be reused (all 6 side chains share the same control)
@@ -241,7 +242,11 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
         mean_ddG_binding = np.mean(np.array(ddG_binding))
         std_ddG = np.std(np.array(ddG))
         std_ddG_binding = np.std(np.array(ddG_binding))
-        super_real_data[k] = {'mean_ddG': mean_ddG, 'mean_ddG_binding': mean_ddG_binding,'std_ddG': std_ddG, 'std_ddG_binding': std_ddG_binding, 'mutant_path': Mutant_path}
+
+        median_mutant_path = Mutant_path[len(Mutant_path)//2] #Returning the median (#NOTE can change to last structure) structure as the representative structure for continuing modification.
+        median_mutant_ddG = ddG[len(Mutant_path)//2]
+        median_mutant_ddG_binding = ddG_binding[len(Mutant_path)//2]
+        super_real_data[k] = {'mean_ddG': mean_ddG, 'mean_ddG_binding': mean_ddG_binding,'std_ddG': std_ddG, 'std_ddG_binding': std_ddG_binding, 'median_mutant_path': median_mutant_path, 'median_mutant_ddG': median_mutant_ddG, 'median_mutant_ddG_binding': median_mutant_ddG_binding}
     return super_real_data
 
 def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats, round, mean_baseline: float = 1,  std_baseline: float = 3, outpath: Path = None, starting_pose: Path = None, repeating: bool=False): #Repeats adds how many different channels for the same mutations runs.
@@ -255,15 +260,22 @@ def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats
         if (d['mean_ddG'] > mean_baseline or d['mean_ddG_binding'] > mean_baseline) or (d['std_ddG'] > std_baseline or d['std_ddG_binding'] > std_baseline):
             continue #Remove structures that does not pass the baseline
         else:  
-            mutant_path = d['mutant_path'][len(d['mutant_path'])//2] #Returning the median (#NOTE can change to last structure) structure as the representative structure for continuing modification.
-            log_result(HERE/'log_results'/f'scan_{file_prefix}_{chain_id}{resnum}.csv', round=round, chain=chain_id, resnum=resnum, ncaa= s_c, ddG_mean=d['mean_ddG'], ddG_binding_mean=d['mean_ddG_binding'], kept=keep, file=mutant_path.name)
-            shutil.move(mutant_path, outpath/f'{mutant_path.stem}.cif') #Moving the files from old draft folder to the actual training file. .3f use 3 floats after the decimal place.
-            history_best_combination.append((resnum, s_c, outpath/f'{mutant_path.stem}.cif'))
+            median_mutant_path = d['median_mutant_path']
+            median_mutant_path_split = median_mutant_path.stem.split('_')
+            modified_save_name_for_median_mutant = median_mutant_path_split[0] + '_' + median_mutant_path_split[2] + '_' + median_mutant_path_split[3] + '.cif'
+            final_path = outpath/modified_save_name_for_median_mutant
+            median_mutant_ddG = d['median_mutant_ddG']
+            median_mutant_ddG_binding = d['median_mutant_ddG_binding']
+            #!Claude wrote this: results table is now one csv per residue (scan_<prefix>_<chain><resnum>.csv) because parallel workers must not write into the same csv. Join the csv files afterwards for one table.
+            log_result(HERE/'log_results'/f'scan_{file_prefix}_{chain_id}{resnum}.csv', chain=chain_id, resnum=resnum, ncaa= s_c, ddG = f"{median_mutant_ddG:.5f}", ddG_binding = f"{median_mutant_ddG_binding:.5f}", ddG_mean=f"{d['mean_ddG']:.5f}", ddG_binding_mean=f"{d['mean_ddG_binding']:.5f}", kept=keep, file=str(final_path), round=round) #Note for f"{d['mean_ddG_binding']:.5f}" always use double quote "here" to differentiate the inside and the outside, which uses single quotation.
+            shutil.move(median_mutant_path, final_path) #Moving the files from old draft folder to the actual training file. .3f use 3 floats after the decimal place.
+            history_best_combination.append((resnum, s_c, final_path))
 
     #Can modify the structure to keep only the top 5 best designs with highest effect ddG_binding
     return history_best_combination
     
                      
+#!Claude wrote this (start): parallel running, one residue per worker process. Everything down to the matching (end) line was copied from Rosetta_scoring_merged.py.
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
 def run_residues_parallel(jobs, n_workers):
@@ -282,8 +294,11 @@ def run_residues_parallel(jobs, n_workers):
                 yield chain_id, resnum, fut.result()
             except Exception as e:
                 print(f'Residue {chain_id}{resnum} FAILED: {type(e).__name__}: {e}. Re-run to resume it.')
+#!Claude wrote this (end)
 
-def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50, n_workers: int = 4): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum. n_workers = residues processed at the same time (round 1 only)
+#!Claude wrote this: n_workers argument added to score_eval, and list_rc turned into a list (below), for the parallel run.
+def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50, n_workers: int = 4, mean_baseline: int = 0, std_baseline: float = 1): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum. n_workers = residues processed at the same time (round 1 only)
+    #!Claude wrote this
     list_rc = list(list_rc) #dict_keys cannot be sent to another process (not picklable)
     chain_fixed_file = get_chains(file)
     relaxed_control = relax_pose(chain_fixed_file)
@@ -308,7 +323,8 @@ def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds:
             outpath_n = outpath/f'sub_{idx+1}'
             outpath_n.mkdir(parents=True, exist_ok=True)
 
-            jobs = [(list_chain_id[index], list_resnum[index], dict(relaxed_control=control_path, file_prefix=path_prefix, list_sc=list_rc, n_repeats=n_repeats, round=idx, outpath=outpath)) for index in range(len(list_resnum))] #One job per interface residue
+            #!Claude wrote this: round 1 builds one job per interface residue and runs them in parallel (replaces the old sequential for-loop over residues).
+            jobs = [(list_chain_id[index], list_resnum[index], dict(relaxed_control=control_path, file_prefix=path_prefix, list_sc=list_rc, n_repeats=n_repeats, round=idx, outpath=outpath, mean_baseline=mean_baseline, std_baseline=std_baseline)) for index in range(len(list_resnum))] #One job per interface residue
             for chain_id, resnum, combination in run_residues_parallel(jobs, n_workers):
                 for resnum, _, structure in combination:
                     survived_structure[str(idx+1)][structure] = {'used_res_num': []} #resnum = lucky number
@@ -323,7 +339,7 @@ def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds:
                 for index in range(len(list_resnum_n)):
                     chain_id_n = list_chain_id_n[index]
                     resnum_n = list_resnum_n[index]
-                    combination = iteration(control_path, path_prefix, list_rc, resnum_n, chain_id_n, n_repeats, round=idx, outpath=outpath_n,starting_pose= modified_structure)
+                    combination = iteration(control_path, path_prefix, list_rc, resnum_n, chain_id_n, n_repeats, round=idx, outpath=outpath_n,starting_pose= modified_structure, mean_baseline=mean_baseline, std_baseline=std_baseline)
                     for resnum, _, structure in combination: 
                         survived_structure[str(idx+1)][structure] = {'used_res_num': survived_structure[str(idx)][modified_structure]['used_res_num'].copy()} #resnum = lucky number. Used in id in previous structure
                         survived_structure[str(idx+1)][structure]['used_res_num'] += [resnum]
@@ -367,7 +383,8 @@ def show_in_pymol(parent_res, s_c, chain_id, resnum):
 
 
 if __name__ == '__main__':
+    #!Claude wrote this: OMP_NUM_THREADS and n_workers added for the parallel run.
     import os
     os.environ['OMP_NUM_THREADS'] = '1' #Set BEFORE the workers start (they inherit it): stops each worker's torch/numpy from grabbing every core and fighting the others
-    score_eval('2AN6_test_chains_fixed.cif', n_workers=4)
+    score_eval('2AN6_test_chains_fixed.cif', n_repeats=1, n_workers=4, mean_baseline=1, std_baseline=2)
     
