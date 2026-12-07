@@ -46,15 +46,19 @@ def relax_pose(file: str, chain_id=None, resnum=None, radius: float = 8.0, fast_
 
     return pose
 
-def score_binding(control, mutant, control_relaxed: bool = False, mutant_relaxed: bool=False): 
+def score_binding(control, mutant, control_relaxed: bool = False, mutant_relaxed: bool=False, partner: str=None): 
     control = relax_pose(control) if not control_relaxed else pyrosetta.pose_from_file(str(control))
  
     mutant = relax_pose(mutant) if not mutant_relaxed else pyrosetta.pose_from_file(str(mutant))
 
-    chains_length = {(control.chain_end(c) - control.chain_begin(c) + 1): (control.pdb_info().chain(control.chain_begin(c))) for c in range(1, control.num_chains()+1)} #Rosetta uses index from 1 
-    res_length_sorted = sorted([k for k in chains_length.keys()]) #NOTE: Handling Pyrosetta way of measuring chain length and pose length
-    
-    partners = DockingPartners.docking_partners_from_string(f"{chains_length[res_length_sorted[1]]}_{chains_length[res_length_sorted[0]]}") #Assuming that the pose only 2 two chains 1 protein + 1 peptide (Receptor: A and Binder: B)
+    if partner is None:
+        chains_length = {(control.chain_end(c) - control.chain_begin(c) + 1): (control.pdb_info().chain(control.chain_begin(c))) for c in range(1, control.num_chains()+1)} #Rosetta uses index from 1 
+        res_length_sorted = sorted([k for k in chains_length.keys()]) #NOTE: Handling Pyrosetta way of measuring chain length and pose length
+        
+        partners = DockingPartners.docking_partners_from_string(f"{chains_length[res_length_sorted[1]]}_{chains_length[res_length_sorted[0]]}") #Assuming that the pose only 2 two chains 1 protein + 1 peptide (Receptor: A and Binder: B)
+    else: #There are more chain than 1 chain as receptor expect something (Ex: "HL_A" first is receptor and A is ligand)
+        partners = DockingPartners.docking_partners_from_string(partner)
+
     Interface_analyzer = InterfaceAnalyzerMover(partners) #Analyzing the receptor chain to the mutant binders. Mutant_chain can represent control_peptide chain since they share the same chain id. 
     Interface_analyzer.set_scorefunction(score_fxn)
     Interface_analyzer.set_compute_interface_sc(False) #Ignoring or muting the interface error 
@@ -132,7 +136,7 @@ Data_path = Path(__file__).parent/'data'/'ncaa'
 pool = torch.load(Data_path/'cys_pool.pth', weights_only=False) #False because the .pth also contains biotite object. Not only torch saved object.
 #print(pool['HIS']) #can use type() to check the object type
 
-def substitution(file, chain_id, resnum, s_c, file_prefix: str, relax_function=fast_relax_tmol):  #No parenthases when calling a function if you don't want to add value in there
+def substitution(file, chain_id, resnum, s_c, file_prefix: str, relax_function=fast_relax_tmol, control_file=None):  #No parenthases when calling a function if you don't want to add value in there
     st = bsio.load_structure(file, model=1) #Model=1 returns the table for first model only
     #NOTE: Category name: ['chain_id', 'res_id', 'ins_code', 'res_name', 'hetero', 'atom_name', 'element'] (Checked by: get_annotation_categories())
     peptide = st[(st.chain_id == chain_id) & (st.element != 'H')] #Boolean indexing
@@ -190,7 +194,7 @@ def substitution(file, chain_id, resnum, s_c, file_prefix: str, relax_function=f
     relaxed_pose = relax_function(confidence_path, chain_id, resnum)
     relaxed_pose.dump_cif(str(cif_path))
 
-    control = bsio.load_structure(file, model=1)
+    control = bsio.load_structure(control_file, model=1) if control_file is not None else bsio.load_structure(file, model=1)
     control = control[control.element != 'H'] #Removing H from the structure to let Rosetta to rebuild it, like it did to mutant. 
     control = control[control.chain_id != chain_id] + control[control.chain_id == chain_id] #Following pattern in modified_complex
     bsio.save_structure(control_path, control)
@@ -201,12 +205,12 @@ def substitution(file, chain_id, resnum, s_c, file_prefix: str, relax_function=f
     return cif_path, control_path, confidence_path
 
 #Part 3: Creating synthetic data
-def one_trial(control, chain_id, resnum, s_c, file_prefix):
-    path, control_path, confidence_path = substitution(control, chain_id, resnum, s_c, file_prefix)
-    ddG, ddG_binding = score_binding(control_path, str(path), control_relaxed=True, mutant_relaxed=True)
-    return ddG, ddG_binding, path, confidence_path
+def one_trial(control, chain_id, resnum, s_c, file_prefix, partner:str=None, control_file=None):
+    path, control_path, confidence_path = substitution(control, chain_id, resnum, s_c, file_prefix, control_file=control_file)
+    ddG, ddG_binding = score_binding(control_path, str(path), control_relaxed=True, mutant_relaxed=True, partner=partner)
+    return ddG, ddG_binding, path, confidence_path, control_path
 
-def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, round, rerun_time: int = None): #Inspired by Flex ddG: https://pubs.acs.org/jpcbfk/article-pdf/122/21/5389/11041878/jp7b11367.pdf (Both control + mutant: 1 global relaxation with Fastrelax + 1 residue relaxation surrounding the modified NCAA only)
+def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, round, rerun_time: int = None, partner:str=None, control_file: str=None): #Inspired by Flex ddG: https://pubs.acs.org/jpcbfk/article-pdf/122/21/5389/11041878/jp7b11367.pdf (Both control + mutant: 1 global relaxation with Fastrelax + 1 residue relaxation surrounding the modified NCAA only). Partner = Multi-chain supports
     trash_relaxed_repo = HERE/'trash_ignore_relaxed_control'
     trash_relaxed_repo.mkdir(parents=True, exist_ok=True)
 
@@ -218,41 +222,48 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
 
     comprehensive_data = {k: [] for k in list_rc} #Returning dict per side_chains. Each value inside dict (ddG, ddG_binding, path_to_generated_structure)
     super_real_data = {k: {} for k in list_rc}
+    
+    path = trash_relaxed_repo/f'{path_prefix}_{chain_id}{resnum}_relaxed.cif'
+    if not path.exists():                                         # relaxed once; a rerun reuses the file
+        fast_relax_tmol(file, prepare_ligands=False).dump_cif(str(path))
+
+    path_control = None
+    if control_file is not None:                                  # step 1 can pass None: the control is then made from `path`
+        path_control = trash_relaxed_repo/f'{path_prefix}_{chain_id}{resnum}_relaxed_control.cif'
+        if not path_control.exists():
+            fast_relax_tmol(control_file, prepare_ligands=False).dump_cif(str(path_control))
+
     for repeat_idx in range(n_repeats):
-        #!Claude wrote this: chain + resnum added to the file name so that parallel workers (one per residue) never write the same file. (Just line 217)
-        path = trash_relaxed_repo/f'{path_prefix}_{chain_id}{resnum}_(rep={repeat_idx})_relaxed.cif' #chain+resnum in the name: parallel workers (one per residue) must not write the same file
-        missing = [s for s in list_rc if (repeat_idx, s) not in done] #Side chains of this repeat that still have to be run
-        partial = len(missing) < len(list_rc) #Some of this repeat was saved before the crash, so its relaxed control must be reused (all 6 side chains share the same control)
-        if missing and not (partial and path.exists()):
-            relaxed_structure = fast_relax_tmol(file, prepare_ligands=False) #Prepare_ligands=False for there is no NCAA being substituted in here
-            relaxed_structure.dump_cif(str(path))
         for s_c in list_rc:
             if (repeat_idx, s_c) in done:
                 ddG_value, ddG_binding_value, mut_path = done[(repeat_idx, s_c)] #Already saved: take it from the csv instead of recomputing
             else:
                 name_prefix = f'{path_prefix}_rep{repeat_idx}_rerun_{rerun_time}' if rerun_time is not None else f'{path_prefix}_rep{repeat_idx}'
-                ddG_value, ddG_binding_value, _, mut_path = one_trial(path, chain_id, resnum, s_c, file_prefix=name_prefix)
+                ddG_value, ddG_binding_value, mut_path, _, control_path = one_trial(path, chain_id, resnum, s_c, file_prefix=name_prefix, partner=partner, control_file=control_file)
                 log_result(trials_csv, round=round, repeat=repeat_idx, chain=chain_id, resnum=resnum, ncaa=s_c, ddG=ddG_value, ddG_binding=ddG_binding_value, file=str(mut_path)) #Full path (not just the name) so a resume can find the file again
-            comprehensive_data[s_c].append((ddG_value, ddG_binding_value, mut_path))
+            comprehensive_data[s_c].append((ddG_value, ddG_binding_value, mut_path, control_path))
 
     for k in comprehensive_data.keys():
         comprehensive_data[k].sort(key=lambda t: t[1]) #Sort the list of tuples based on the ddG_binding_value (used for Mutant_path arrangement). Note "key=" is used to specify the position for comparison especially our factor is simply a tuple in this case.
         ddG = []
         ddG_binding = []
         Mutant_path = []
-        for a, b, c in comprehensive_data[k]:
+        control_path_list = []
+        for a, b, c, d in comprehensive_data[k]:
             ddG.append(a)
             ddG_binding.append(b)
             Mutant_path.append(c)
+            control_path_list.append(d)
         mean_ddG = np.mean(np.array(ddG))
         mean_ddG_binding = np.mean(np.array(ddG_binding))
         std_ddG = np.std(np.array(ddG))
         std_ddG_binding = np.std(np.array(ddG_binding))
 
         median_mutant_path = Mutant_path[len(Mutant_path)//2] #Returning the median (#NOTE can change to last structure) structure as the representative structure for continuing modification.
+        control_path = control_path_list[len(Mutant_path)//2]
         median_mutant_ddG = ddG[len(Mutant_path)//2]
         median_mutant_ddG_binding = ddG_binding[len(Mutant_path)//2]
-        super_real_data[k] = {'mean_ddG': mean_ddG, 'mean_ddG_binding': mean_ddG_binding,'std_ddG': std_ddG, 'std_ddG_binding': std_ddG_binding, 'median_mutant_path': median_mutant_path, 'median_mutant_ddG': median_mutant_ddG, 'median_mutant_ddG_binding': median_mutant_ddG_binding}
+        super_real_data[k] = {'mean_ddG': mean_ddG, 'mean_ddG_binding': mean_ddG_binding,'std_ddG': std_ddG, 'std_ddG_binding': std_ddG_binding, 'median_mutant_path': median_mutant_path, 'median_mutant_ddG': median_mutant_ddG, 'median_mutant_ddG_binding': median_mutant_ddG_binding, 'control_file': control_path}
     return super_real_data
 
 def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats, round, mean_baseline: float = 1,  std_baseline: float = 3, outpath: Path = None, starting_pose: Path = None, repeating: bool=False, rerun_time: int = None): #Repeats adds how many different channels for the same mutations runs.
