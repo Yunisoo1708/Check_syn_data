@@ -11,6 +11,8 @@ from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover #Measuri
 from pyrosetta.rosetta.core.pose import DockingPartners
 from helper_functions import get_chains, log_result, read_results
 pyrosetta.init()
+import torch
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 #Hyperparameter: 
 score_fxn =  pyrosetta.get_score_function(True) #True = Full-atom. False = Centroid based. Define the score function. Centroid or full atoms function
@@ -69,11 +71,13 @@ def score_binding(control, mutant, control_relaxed: bool = False, mutant_relaxed
     ddG = score_mutant - score_control #ddG = General structure stability 
     return ddG, d_G_mut - d_G_ctrl
 
+#Step 1.1: Import values from Tmol function for time acceleration
+from tmol_bridge import fast_relax_tmol #NOTE: Second option for optimization. Faster than pure Pyrosetta with relax_pose()
+
 #Step 2: Use NCFlow to actually rebuild the cystein-based side chains and score their mutation scores versus the original one. 
 from Bio.PDB import MMCIFParser, PDBParser, NeighborSearch
 from Bio.PDB.Polypeptide import is_aa
 import biotite.structure as bstruct #NOTE: THIS provides tool to work the table. Finding bonds, filtering backbone_atoms, joining arrays, etcs
-import torch
 from easydict import EasyDict
 from load_checkpoint import load_ncflow
 from list_residues import load_model, interface_residues
@@ -90,7 +94,6 @@ HERE = Path(__file__).parent
 sys.path.insert(0, HERE/'ncflow_pipeline'/'ncflow'/'utils') #Only specify the folder location not the exact file in here to look for
 from utils.train_utils import recursive_to
 
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
 ncflow, config = load_ncflow(device=device)
 conf_model, _ = load_ncflow(name='conf', device=device) #loading confidence model
 
@@ -129,7 +132,7 @@ Data_path = Path(__file__).parent/'data'/'ncaa'
 pool = torch.load(Data_path/'cys_pool.pth', weights_only=False) #False because the .pth also contains biotite object. Not only torch saved object.
 #print(pool['HIS']) #can use type() to check the object type
 
-def substitution(file, chain_id, resnum, s_c, file_prefix: str): 
+def substitution(file, chain_id, resnum, s_c, file_prefix: str, relax_function=fast_relax_tmol):  #No parenthases when calling a function if you don't want to add value in there
     st = bsio.load_structure(file, model=1) #Model=1 returns the table for first model only
     #NOTE: Category name: ['chain_id', 'res_id', 'ins_code', 'res_name', 'hetero', 'atom_name', 'element'] (Checked by: get_annotation_categories())
     peptide = st[(st.chain_id == chain_id) & (st.element != 'H')] #Boolean indexing
@@ -173,16 +176,18 @@ def substitution(file, chain_id, resnum, s_c, file_prefix: str):
     modified_complex.occupancy[:] = 1.0 #Assuming 1.0 for all the atoms
     single_name_chain_complex = single_atom_name(modified_complex) #Make every chain to become independent letter to fit Rosetta requirement
 
+
     #Saving structures
     outpath = HERE/'draft_modified_structure'/file_prefix
     outpath.mkdir(parents=True, exist_ok=True) #Parents=True create nested folders if subfolders do not exist.
-    bsio.save_structure(outpath/f'{file_prefix}_({parent_res}{resnum}_{s_c}).cif', single_name_chain_complex)
+    bsio.save_structure(outpath/f'{file_prefix}_({parent_res}{resnum}_{s_c})_confidence_included.cif', single_name_chain_complex)
     print(f'Saved structure to "{file_prefix}_{parent_res}{resnum}_by_{s_c}.cif" ')
+    confidence_path = outpath/f'{file_prefix}_({parent_res}{resnum}_{s_c})_confidence_included.cif'
     cif_path = outpath/f'{file_prefix}_({parent_res}{resnum}_{s_c}).cif'
     control_path = outpath/f'{file_prefix}_({parent_res}{resnum}_{s_c})_control.cif'
 
     #Relaxing the side chain and area surrounding it (boundary: 8 angstrom)
-    relaxed_pose = relax_pose(cif_path, chain_id, resnum)
+    relaxed_pose = relax_function(confidence_path, chain_id, resnum)
     relaxed_pose.dump_cif(str(cif_path))
 
     control = bsio.load_structure(file, model=1)
@@ -190,18 +195,18 @@ def substitution(file, chain_id, resnum, s_c, file_prefix: str):
     control = control[control.chain_id != chain_id] + control[control.chain_id == chain_id] #Following pattern in modified_complex
     bsio.save_structure(control_path, control)
 
-    control_relax_pose = relax_pose(control_path, chain_id, resnum)
+    control_relax_pose = relax_function(control_path, chain_id, resnum)
     control_relax_pose.dump_cif(str(control_path))
 
-    return cif_path, control_path
+    return cif_path, control_path, confidence_path
 
 #Part 3: Creating synthetic data
 def one_trial(control, chain_id, resnum, s_c, file_prefix):
-    path, control_path = substitution(control, chain_id, resnum, s_c, file_prefix)
+    path, control_path, confidence_path = substitution(control, chain_id, resnum, s_c, file_prefix)
     ddG, ddG_binding = score_binding(control_path, str(path), control_relaxed=True, mutant_relaxed=True)
-    return ddG, ddG_binding, path
+    return ddG, ddG_binding, path, confidence_path
 
-def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, round): #Inspired by Flex ddG: https://pubs.acs.org/jpcbfk/article-pdf/122/21/5389/11041878/jp7b11367.pdf (Both control + mutant: 1 global relaxation with Fastrelax + 1 residue relaxation surrounding the modified NCAA only)
+def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, round, rerun_time: int = None): #Inspired by Flex ddG: https://pubs.acs.org/jpcbfk/article-pdf/122/21/5389/11041878/jp7b11367.pdf (Both control + mutant: 1 global relaxation with Fastrelax + 1 residue relaxation surrounding the modified NCAA only)
     trash_relaxed_repo = HERE/'trash_ignore_relaxed_control'
     trash_relaxed_repo.mkdir(parents=True, exist_ok=True)
 
@@ -219,13 +224,14 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
         missing = [s for s in list_rc if (repeat_idx, s) not in done] #Side chains of this repeat that still have to be run
         partial = len(missing) < len(list_rc) #Some of this repeat was saved before the crash, so its relaxed control must be reused (all 6 side chains share the same control)
         if missing and not (partial and path.exists()):
-            relaxed_structure = relax_pose(file)
+            relaxed_structure = fast_relax_tmol(file, prepare_ligands=False) #Prepare_ligands=False for there is no NCAA being substituted in here
             relaxed_structure.dump_cif(str(path))
         for s_c in list_rc:
             if (repeat_idx, s_c) in done:
                 ddG_value, ddG_binding_value, mut_path = done[(repeat_idx, s_c)] #Already saved: take it from the csv instead of recomputing
             else:
-                ddG_value, ddG_binding_value, mut_path = one_trial(path, chain_id, resnum, s_c, file_prefix=f'{path_prefix}_rep{repeat_idx}')
+                name_prefix = f'{path_prefix}_rep{repeat_idx}_rerun_{rerun_time}' if rerun_time is not None else f'{path_prefix}_rep{repeat_idx}'
+                ddG_value, ddG_binding_value, _, mut_path = one_trial(path, chain_id, resnum, s_c, file_prefix=name_prefix)
                 log_result(trials_csv, round=round, repeat=repeat_idx, chain=chain_id, resnum=resnum, ncaa=s_c, ddG=ddG_value, ddG_binding=ddG_binding_value, file=str(mut_path)) #Full path (not just the name) so a resume can find the file again
             comprehensive_data[s_c].append((ddG_value, ddG_binding_value, mut_path))
 
@@ -249,11 +255,11 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
         super_real_data[k] = {'mean_ddG': mean_ddG, 'mean_ddG_binding': mean_ddG_binding,'std_ddG': std_ddG, 'std_ddG_binding': std_ddG_binding, 'median_mutant_path': median_mutant_path, 'median_mutant_ddG': median_mutant_ddG, 'median_mutant_ddG_binding': median_mutant_ddG_binding}
     return super_real_data
 
-def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats, round, mean_baseline: float = 1,  std_baseline: float = 3, outpath: Path = None, starting_pose: Path = None, repeating: bool=False): #Repeats adds how many different channels for the same mutations runs.
+def iteration(relaxed_control, file_prefix, list_sc, resnum, chain_id, n_repeats, round, mean_baseline: float = 1,  std_baseline: float = 3, outpath: Path = None, starting_pose: Path = None, repeating: bool=False, rerun_time: int = None): #Repeats adds how many different channels for the same mutations runs.
     history_best_combination = []
 
     source = relaxed_control if starting_pose is None else starting_pose
-    repeat_design_data = repeat_design(source, chain_id, resnum, file_prefix, n_repeats, list_sc, round)
+    repeat_design_data = repeat_design(source, chain_id, resnum, file_prefix, n_repeats, list_sc, round, rerun_time=rerun_time)
 
     for s_c, d in repeat_design_data.items(): 
         keep = True
@@ -297,11 +303,11 @@ def run_residues_parallel(jobs, n_workers):
 #!Claude wrote this (end)
 
 #!Claude wrote this: n_workers argument added to score_eval, and list_rc turned into a list (below), for the parallel run.
-def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50, n_workers: int = 4, mean_baseline: int = 0, std_baseline: float = 1): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum. n_workers = residues processed at the same time (round 1 only)
+def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds: int = 5, n_repeats: int=50, n_workers: int = 4, mean_baseline: int = 0, std_baseline: float = 1, rerun_time: int = None): #NOTE: n_rounds = Number of interation. n_rounds =5, which correlates to 6 substitution maximum. n_workers = residues processed at the same time (round 1 only)
     #!Claude wrote this
     list_rc = list(list_rc) #dict_keys cannot be sent to another process (not picklable)
     chain_fixed_file = get_chains(file)
-    relaxed_control = relax_pose(chain_fixed_file)
+    relaxed_control = fast_relax_tmol(chain_fixed_file, prepare_ligands=False) #Prepare_ligands=False because there is no NCAA residue in here
     repository = HERE/'complex_relaxed_pose_repo'
     repository.mkdir(parents=True, exist_ok=True)
     control_path = repository/f'{Path(file).stem}_relaxed.cif'
@@ -324,7 +330,7 @@ def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds:
             outpath_n.mkdir(parents=True, exist_ok=True)
 
             #!Claude wrote this: round 1 builds one job per interface residue and runs them in parallel (replaces the old sequential for-loop over residues).
-            jobs = [(list_chain_id[index], list_resnum[index], dict(relaxed_control=control_path, file_prefix=path_prefix, list_sc=list_rc, n_repeats=n_repeats, round=idx, outpath=outpath, mean_baseline=mean_baseline, std_baseline=std_baseline)) for index in range(len(list_resnum))] #One job per interface residue
+            jobs = [(list_chain_id[index], list_resnum[index], dict(relaxed_control=control_path, file_prefix=path_prefix, list_sc=list_rc, n_repeats=n_repeats, round=idx, outpath=outpath, mean_baseline=mean_baseline, std_baseline=std_baseline, rerun_time=rerun_time)) for index in range(len(list_resnum))] #One job per interface residue
             for chain_id, resnum, combination in run_residues_parallel(jobs, n_workers):
                 for resnum, _, structure in combination:
                     survived_structure[str(idx+1)][structure] = {'used_res_num': []} #resnum = lucky number
@@ -339,7 +345,7 @@ def score_eval(file, resnum_ref=None, list_rc: dict = s_c_list.keys(), n_rounds:
                 for index in range(len(list_resnum_n)):
                     chain_id_n = list_chain_id_n[index]
                     resnum_n = list_resnum_n[index]
-                    combination = iteration(control_path, path_prefix, list_rc, resnum_n, chain_id_n, n_repeats, round=idx, outpath=outpath_n,starting_pose= modified_structure, mean_baseline=mean_baseline, std_baseline=std_baseline)
+                    combination = iteration(control_path, path_prefix, list_rc, resnum_n, chain_id_n, n_repeats, round=idx, outpath=outpath_n,starting_pose= modified_structure, mean_baseline=mean_baseline, std_baseline=std_baseline, rerun_time=rerun_time)
                     for resnum, _, structure in combination: 
                         survived_structure[str(idx+1)][structure] = {'used_res_num': survived_structure[str(idx)][modified_structure]['used_res_num'].copy()} #resnum = lucky number. Used in id in previous structure
                         survived_structure[str(idx+1)][structure]['used_res_num'] += [resnum]
