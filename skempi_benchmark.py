@@ -43,41 +43,59 @@ def batch_substitution(processed_dataset, n_repeats: int=20):
     mutant_list_final = []
     ddG_final = []
     ddG_binding_final = []
+    result_file = Path(processed_dataset).with_name(Path(processed_dataset).stem + '_results.csv')
+    columns = ['pdb', 'mutated_chains', 'ddG_binding_experimental', 'in-silico_ddG_binding', 'in-silico_ddG', 'mutant_location', 'ddG_std']   # new: ddG_std
+
+    with open(str(result_file), 'w') as f:
+            writer = csv.writer(f)
+            writer.writerow(columns)
 
     for _, row in df.iterrows():  #iterrows returns index, row
-        partner = row['partners']
-        coarse_mutated_info = row['mutated_chains'].split(',')
-        control_file = str(structure_path/f"{row['pdb']}.pdb") #Outer quote " " must be different from inner quote ''
-        file_prefix = row['pdb']
+        try:
+            partner = row['partners']
+            coarse_mutated_info = row['mutated_chains'].split(',')
+            control_file = str(structure_path/f"{row['pdb']}.pdb") #Outer quote " " must be different from inner quote ''
+            file_prefix = row['pdb']
 
-        mod_file_list = []
-        mod_file_list += [control_file]
+            mod_file_list = []
+            mod_file_list += [control_file]
 
-        growing_ddG = []
-        growing_ddG_binding = [] #Storing the ddG value for all the running calculation
+            growing_ddG = []
+            growing_ddG_binding = [] #Storing the ddG value for all the running calculation
 
-        for idx, info in enumerate(coarse_mutated_info):  
-            chain, resnum, s_c = info.split('_')
-            s_c = one_to_three.get(s_c)
-            file_prefix = file_prefix + '_' + chain + resnum + s_c
-            resnum = int(resnum)
-            recent_mutant_path = mod_file_list[-1]
-            output = repeat_design(recent_mutant_path, chain, resnum, file_prefix, n_repeats=n_repeats, list_rc=[s_c], round=0, partner=partner, control_file=control_file)
-            median_ddG, median_ddG_binding, median_mutant_path = output[s_c]['median_mutant_ddG'], output[s_c]['median_mutant_ddG_binding'], output[s_c]['median_mutant_path'] 
-            growing_ddG.append(median_ddG)
-            growing_ddG_binding.append(median_ddG_binding)
-            control_file = output[s_c]['control_file'] #Update the control file to match the # of relaxation has happened to mutant pose
-            mod_file_list.append(str(median_mutant_path))
+            growing_std_ddG_binding = []
 
-        mutant_list_final.append(mod_file_list[-1])
-        ddG_final.append(growing_ddG[-1])
-        ddG_binding_final.append(growing_ddG_binding[-1])
+            for idx, info in enumerate(coarse_mutated_info):  
+                chain, resnum, s_c = info.split('_')
+                s_c = one_to_three.get(s_c)
+                file_prefix = file_prefix + '_' + chain + resnum + s_c
+                resnum = int(resnum)
+                recent_mutant_path = mod_file_list[-1]
+                output = repeat_design(recent_mutant_path, chain, resnum, file_prefix, n_repeats=n_repeats, list_rc=[s_c], round=0, partner=partner, control_file=control_file)
+                median_ddG, median_ddG_binding, median_mutant_path, std_ddG_binding = output[s_c]['median_mutant_ddG'], output[s_c]['median_mutant_ddG_binding'], output[s_c]['median_mutant_path'], output[s_c]['std_ddG_binding'] 
+                growing_ddG.append(median_ddG)
+                growing_ddG_binding.append(median_ddG_binding)
+                growing_std_ddG_binding.append(std_ddG_binding)
+                control_file = output[s_c]['control_file'] #Update the control file to match the # of relaxation has happened to mutant pose
+                mod_file_list.append(str(median_mutant_path))
 
-    with open('processed_skempi.csv', 'w') as f:
-        writer = csv.writer(f)
-        writer.writerow['in-silico_ddG_binding', 'in-silico_ddG','mutant_location']
-        writer.writerows([ddG_binding_final, ddG_final, mutant_list_final])
+            mutant_location = mod_file_list[-1]
+            ddG = growing_ddG[-1]
+            ddG_binding = growing_ddG_binding[-1]
+            std_binding = growing_std_ddG_binding[-1]
 
+            with open(str(result_file), 'a') as f:
+                writer = csv.writer(f)
+                writer.writerow([row['pdb'], row['mutated_chains'], row['ddG_binding'], ddG_binding, ddG, mutant_location, std_binding])
+
+        except Exception as e:
+            with open('failed_complexes.txt', 'w') as f:
+                f.write(f"{row['pdb']}_{row['mutated_chains']} \t {e} \n")
+
+            mutant_list_final.append('N/A')
+            ddG_final.append('N/A')
+            ddG_binding_final.append('N/A')
+            continue
 
 if __name__ == '__main__':
-    batch_substitution('processed_skempi.csv')
+    batch_substitution('processed_skempi_part1.csv')
