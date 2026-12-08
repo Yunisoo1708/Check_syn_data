@@ -66,7 +66,7 @@ def batch_substitution(processed_dataset, n_repeats: int=20):
             median_ddG, median_ddG_binding, median_mutant_path = output[s_c]['median_mutant_ddG'], output[s_c]['median_mutant_ddG_binding'], output[s_c]['median_mutant_path'] 
             growing_ddG.append(median_ddG)
             growing_ddG_binding.append(median_ddG_binding)
-            control_file = output['control_file'] #Update the control file to match the # of relaxation has happened to mutant pose
+            control_file = output[s_c]['control_file'] #Update the control file to match the # of relaxation has happened to mutant pose
             mod_file_list.append(str(median_mutant_path))
 
         mutant_list_final.append(mod_file_list[-1])

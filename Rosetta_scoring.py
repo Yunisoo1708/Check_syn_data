@@ -237,6 +237,7 @@ def repeat_design(file, chain_id, resnum, path_prefix: str, n_repeats, list_rc, 
         for s_c in list_rc:
             if (repeat_idx, s_c) in done:
                 ddG_value, ddG_binding_value, mut_path = done[(repeat_idx, s_c)] #Already saved: take it from the csv instead of recomputing
+                control_path = mut_path.with_name(mut_path.stem + '.cif') #With_name() returns a new path in the same folder with only the file name replaced but folders are kept the same.
             else:
                 name_prefix = f'{path_prefix}_rep{repeat_idx}_rerun_{rerun_time}' if rerun_time is not None else f'{path_prefix}_rep{repeat_idx}'
                 ddG_value, ddG_binding_value, mut_path, _, control_path = one_trial(path, chain_id, resnum, s_c, file_prefix=name_prefix, partner=partner, control_file=control_file)
