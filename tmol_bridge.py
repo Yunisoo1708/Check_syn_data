@@ -7,6 +7,7 @@ It has the same name and arguments as fast_relax_tmol in tmol_worker.py, so in R
 Every call costs about 7 s of start-up (Python + torch + tmol) on top of the relax itself."""
 import json, subprocess, tempfile
 from pathlib import Path
+import biotite.structure.io as bsio
 import pyrosetta
 
 TMOL_PYTHON = '/home/yunisoo/binder/envs/tmol/bin/python'
@@ -22,4 +23,8 @@ def fast_relax_tmol(file, chain_id=None, resnum=None, radius: float = 8.0, prepa
         if proc.returncode != 0 or not result.exists():         # show the real error from the tmol side
             raise RuntimeError(f'tmol relax failed for {file} (exit {proc.returncode}):\n{proc.stderr[-2000:]}')
         cif_path = json.loads(result.read_text())['path']       # the CIF that your function saved
-    return pyrosetta.pose_from_file(cif_path)                   # PyRosetta reads it, back in this environment
+        structure = bsio.load_structure(cif_path, model=1)
+        structure = structure[structure.element != 'H']
+        clean = Path(cif_path).with_name(Path(cif_path).stem + '_no_HOH.cif' ) #With_name only works with path object
+        bsio.save_structure(str(clean), structure)
+    return pyrosetta.pose_from_file(str(clean))                   # PyRosetta reads it, back in this environment
