@@ -13,7 +13,7 @@ one_to_three = {
 
 def calculate_ddG(dataset):
     df = pd.read_csv(dataset, sep=';')
-    R = 0.0019872 #kJ/mol 
+    R = 0.0019872 #kcal/mol*K
     with open('processed_skempi.csv', 'w') as f:
         writer  = csv.writer(f)
         writer.writerow(['pdb', 'partners', 'mutated_chains', 'experimental_ddG_binding']) 
@@ -25,7 +25,7 @@ def calculate_ddG(dataset):
             if pd.isna(k_d_mutant) or pd.isna(k_d_control): #Skips value with NaN value
                 continue
 
-            ddG = -R*T*np.log(k_d_mutant / k_d_control)
+            ddG = R*T*np.log(k_d_mutant / k_d_control) # Equivalent to (dG(mutant) - dG(control))
             pdb, chain1, chain2 = row['#Pdb'].split('_')
 
             partner = f'{chain1}_{chain2}'
@@ -89,7 +89,7 @@ def batch_substitution(processed_dataset, n_repeats: int=20):
                 writer.writerow([row['pdb'], row['mutated_chains'], row['ddG_binding'], ddG_binding, ddG, mutant_location, std_binding])
 
         except Exception as e:
-            with open('failed_complexes.txt', 'w') as f:
+            with open('failed_complexes.txt', 'a') as f:
                 f.write(f"{row['pdb']}_{row['mutated_chains']} \t {e} \n")
 
             mutant_list_final.append('N/A')
