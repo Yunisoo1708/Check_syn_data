@@ -1,11 +1,17 @@
 import json, sys, time, traceback
 from pathlib import Path
 import torch
+import numpy as np #!Claude wrote this: needed for np.isin in the atom-name fix below
+import biotite.structure.info as info #!Claude wrote this: info.residue('ALA').atom_name gives the real (standard) atom names of a residue
 from tmol import atom_array_from_file, pose_stack_from_atom_array, beta2016_score_function, file_from_pose_stack
 from tmol import fast_relax, CartesianMoveMap, CartesianRelaxMinimizer #Fast_relax in tmol is a function.
 from tmol.ops import select_blocks_from_pose_stack, compute_block_centroids_and_furthest_dist, compute_block_adjacency, res_mask_to_coord_mask, build_sidechain_coord_mask
 from tmol.pack import create_dunbrack_sampler_from_database, FixedAAChiSampler, IncludeCurrentSampler   
 
+
+#!Claude wrote this: the 20 standard amino acids. Only these get the atom-name fix below (NCAAs such as CSO keep their atoms because prepare_ligands=True reads them as they are).
+CANONICAL = {'ALA','ARG','ASN','ASP','CYS','GLN','GLU','GLY','HIS','ILE',
+             'LEU','LYS','MET','PHE','PRO','SER','THR','TRP','TYR','VAL'}
 
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 PATH = Path(__file__).parent/'tmol_relaxed_structures'
@@ -14,6 +20,19 @@ PATH.mkdir(parents=True, exist_ok=True)
 
 def fast_relax_tmol(file: str, chain_id=None, resnum=None, radius: float = 8.0, prepare_ligands: bool=True): #Prepare ligands (True) = Tell tmols to prepare the parameters for ncaa residues 
     atoms = atom_array_from_file(file) #Print out a subclass of biotite object. This is purely atoms
+
+    #!Claude wrote this block (atom-name fix for canonical substitutions)
+    #PROBLEM: NCFlow's pool (cys_pool.pth) names every side-chain atom generically (C4, C5, N6, ...), so a mutant ALA has atoms N, CA, C, O, C4 and no CB.
+    #         PyRosetta silently ignored the unknown name. tmol refuses it: "Heavy atoms are absent from the selected chemical definitions: ALA ... C4".
+    #WHY THIS FIXES IT: we delete the side-chain atoms of the mutated residue whose names are not real names for that residue. tmol then rebuilds the side chain itself
+    #         (checked on ALA, PHE and ASN) with correct names (CB, CG, ...), and the relax below repacks it anyway.
+    #         The control residue already has real names, so nothing is deleted and its native side chain stays untouched.
+    if resnum is not None:
+        in_res = (atoms.chain_id == chain_id) & (atoms.res_id == int(resnum)) #True for every atom of the mutated residue
+        name = atoms.res_name[in_res][0] #Three-letter name of the mutated residue
+        if name in CANONICAL: #NCAAs are skipped on purpose (see CANONICAL above)
+            valid = list(info.residue(name).atom_name) #Real atom names for this residue, e.g. ALA -> N, CA, C, O, CB (+ H)
+            atoms = atoms[~(in_res & ~np.isin(atoms.atom_name, valid))] #Keep everything except atoms that are in the mutated residue AND not in the valid list
     pose, context = pose_stack_from_atom_array(atoms, DEVICE, prepare_ligands=prepare_ligands, return_context=True) #Picture Pose lick a list of block, which includes multiple poses in there. This case there is only one pose.
     sfxn = beta2016_score_function(DEVICE, param_db=context.parameter_database) #When a structure introduces ligand residue types at load time, the score function must be created from the ligand-extended parameter database
     scorer = sfxn.render_whole_pose_scoring_module(pose) # render_whole_pose_scoring_module = Method of beta2016 (Use only when you need to score something independently for yourself)

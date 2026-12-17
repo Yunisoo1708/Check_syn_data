@@ -24,7 +24,7 @@ def fast_relax_tmol(file, chain_id=None, resnum=None, radius: float = 8.0, prepa
             raise RuntimeError(f'tmol relax failed for {file} (exit {proc.returncode}):\n{proc.stderr[-2000:]}')
         cif_path = json.loads(result.read_text())['path']       # the CIF that your function saved
         structure = bsio.load_structure(cif_path, model=1)
-        structure = structure[structure.element != 'H']
+        structure = structure[structure.element != 'H'] #Remove H from the structure to avoid errors with disulfide recognition with Pyrosetta
         clean = Path(cif_path).with_name(Path(cif_path).stem + '_no_HOH.cif' ) #With_name only works with path object
         bsio.save_structure(str(clean), structure)
     return pyrosetta.pose_from_file(str(clean))                   # PyRosetta reads it, back in this environment
